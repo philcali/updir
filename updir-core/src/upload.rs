@@ -132,7 +132,7 @@ pub async fn stream_file_for_download(path: &Path) -> Result<axum::response::Res
     let body = axum::body::Body::from_stream(stream);
 
     // Build response without ? since ResponseBuilder::body returns a different error type
-    Ok(axum::response::Response::builder()
+    axum::response::Response::builder()
         .header("Content-Type", get_content_type(path))
         .header("Content-Length", metadata.len().to_string())
         .header(
@@ -145,7 +145,7 @@ pub async fn stream_file_for_download(path: &Path) -> Result<axum::response::Res
             ),
         )
         .body(body)
-        .map_err(|e| AppError::Http(e.to_string()))?)
+        .map_err(|e| AppError::Http(e.to_string()))
 }
 
 /// Get MIME type based on file extension
@@ -193,6 +193,7 @@ pub struct UploadedFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_manager::sanitize_filename;
 
     #[test]
     fn test_sanitize_filename() {

@@ -77,7 +77,7 @@ pub async fn serve_directory(dir_path: PathBuf) -> Result<axum::response::Respon
 }
 
 /// Build HTML for directory listing
-fn build_directory_html(entries: &[DirectoryEntry], current_dir: &PathBuf) -> String {
+fn build_directory_html(entries: &[DirectoryEntry], current_dir: &std::path::Path) -> String {
     let mut html = String::new();
 
     html.push_str(r#"<!DOCTYPE html>
@@ -145,9 +145,7 @@ fn build_directory_html(entries: &[DirectoryEntry], current_dir: &PathBuf) -> St
                 entry.name.clone()
             };
 
-            let file_size = entry
-                .size
-                .map_or_else(|| "-".to_string(), |s| format_bytes(s));
+            let file_size = entry.size.map_or_else(|| "-".to_string(), format_bytes);
             let modified_str = entry.modified.map_or_else(
                 || "-".to_string(),
                 |t| format_duration(t.elapsed().unwrap_or_default()),
@@ -184,7 +182,7 @@ fn build_directory_html(entries: &[DirectoryEntry], current_dir: &PathBuf) -> St
 
     // JavaScript for file operations
     let base_path_display = current_dir
-        .strip_prefix(&std::env::current_dir().unwrap_or_default())
+        .strip_prefix(std::env::current_dir().unwrap_or_default())
         .unwrap_or(current_dir)
         .to_string_lossy();
     html.push_str(&format!(r#"
@@ -322,7 +320,7 @@ pub async fn upload_to_path(
     AxumPath(path): AxumPath<String>,
     body: AxumBytes,
 ) -> Result<AxumJson<Value>> {
-    let filename = path.split('/').last().unwrap_or("upload.bin");
+    let filename = path.split('/').next_back().unwrap_or("upload.bin");
     let config = upload::UploadConfig {
         max_size: state.max_upload_size,
         allowed_extensions: None,

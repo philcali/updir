@@ -65,7 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Create application state with upload size limit from CLI
-    let max_upload_bytes = (args.max_upload_size * 1024 * 1024) as u64;
+    let max_upload_bytes = args.max_upload_size * 1024 * 1024;
     let app_state = Arc::new(AppState::new(base_path, max_upload_bytes));
 
     // Build the router with middleware
