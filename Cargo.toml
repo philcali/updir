@@ -1,0 +1,3 @@
+[workspace]
+members = ["updir-core", "updir"]
+resolver = "2"

@@ -1,0 +1,18 @@
+[package]
+name = "updir"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "updir"
+path = "src/main.rs"
+
+[dependencies]
+updir-core = { path = "../updir-core" }
+tokio = { version = "1.42", features = ["full"] }
+axum = { version = "0.8", features = ["macros"] }
+tower = { version = "0.5" }
+tower-http = { version = "0.6", features = ["trace"] }
+tracing = { version = "0.1" }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4.5", features = ["derive"] }
