@@ -1,44 +1,35 @@
 use crate::error::{AppError, Result};
 use std::path::{Component, Path, PathBuf};
 
-/// Sanitize a filename to prevent illegal characters
+/// Sanitize a filename so it is a single, safe path component.
+///
+/// Rather than an allowlist (which rejected legitimate names such as
+/// `report (final).pdf`, `my+file.png`, or any Unicode), we block only what
+/// is actually dangerous: path separators, null bytes, and the `.`/`..`
+/// traversal entries. Everything else — including parentheses, plus signs,
+/// accented characters, CJK, etc. — is allowed.
 pub fn sanitize_filename(name: &str) -> Result<String> {
-    if name.is_empty() {
-        return Err(AppError::InvalidFileName(
-            "Filename cannot be empty".to_string(),
-        ));
-    }
-
-    // Check for path separators (except the last one which would be a directory)
-    if name.contains("..") || name.contains('/') || name.contains('\\') {
-        return Err(AppError::InvalidFileName(
-            "Filename cannot contain path separators".to_string(),
-        ));
-    }
-
-    // Check for null bytes
     if name.contains('\0') {
         return Err(AppError::InvalidFileName(
             "Filename cannot contain null bytes".to_string(),
         ));
     }
 
-    // Allow alphanumeric, dots, underscores, hyphens, and spaces
-    let valid_chars: std::collections::HashSet<char> =
-        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._- "
-            .chars()
-            .collect();
-
-    for c in name.chars() {
-        if !valid_chars.contains(&c) {
-            return Err(AppError::InvalidFileName(format!(
-                "Invalid character '{}' in filename",
-                c
-            )));
-        }
+    if name.contains('/') || name.contains('\\') {
+        return Err(AppError::InvalidFileName(
+            "Filename cannot contain path separators".to_string(),
+        ));
     }
 
-    Ok(name.trim().to_string())
+    // Trim surrounding whitespace (avoids empty-after-trim and trailing-space
+    // names that some filesystems reject), then reject empty and the `.`/`..`
+    // traversal entries.
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err(AppError::InvalidFileName("Invalid filename".to_string()));
+    }
+
+    Ok(trimmed.to_string())
 }
 
 /// Validate that a requested path stays within the base directory.
@@ -261,6 +252,35 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("updir_validate_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn sanitize_filename_accepts_common_names() {
+        // Previously-rejected names that are perfectly legitimate.
+        assert_eq!(
+            sanitize_filename("report (final).pdf").unwrap(),
+            "report (final).pdf"
+        );
+        assert_eq!(sanitize_filename("my+file.png").unwrap(), "my+file.png");
+        assert_eq!(sanitize_filename("file..txt").unwrap(), "file..txt");
+        assert_eq!(
+            sanitize_filename("café ☕ 2024.txt").unwrap(),
+            "café ☕ 2024.txt"
+        );
+        assert_eq!(sanitize_filename("  spaced  ").unwrap(), "spaced");
+    }
+
+    #[test]
+    fn sanitize_filename_rejects_dangerous_names() {
+        assert!(sanitize_filename("").is_err());
+        assert!(sanitize_filename("   ").is_err());
+        assert!(sanitize_filename(".").is_err());
+        assert!(sanitize_filename("..").is_err());
+        assert!(sanitize_filename("a/b").is_err());
+        assert!(sanitize_filename("a\\b").is_err());
+        assert!(sanitize_filename("../etc/passwd").is_err());
+        assert!(sanitize_filename("/etc/passwd").is_err());
+        assert!(sanitize_filename("a\0b").is_err());
     }
 
     #[test]
