@@ -11,14 +11,12 @@ pub const MAX_UPLOAD_SIZE: u64 = 100 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct UploadConfig {
     pub max_size: u64,
-    pub allowed_extensions: Option<Vec<String>>,
 }
 
 impl Default for UploadConfig {
     fn default() -> Self {
         Self {
             max_size: MAX_UPLOAD_SIZE,
-            allowed_extensions: None,
         }
     }
 }
@@ -32,7 +30,6 @@ pub async fn handle_multipart_upload(
     let mut uploaded_files = Vec::new();
 
     while let Some(field) = multipart.next_field().await? {
-        let name = field.name().map(|n| n.to_string()).unwrap_or_default();
         let filename = field.file_name().map(|f| f.to_string());
 
         // Only process if we have a filename (actual file upload)
@@ -73,20 +70,21 @@ pub async fn handle_multipart_upload(
                 path: destination,
                 size: total_bytes,
             });
-        } else if name == "new_name" || name == "new_path" {
-            // This is for rename operations - text content will be in the field
-            let _ = field.text().await;
         }
     }
 
     Ok(uploaded_files)
 }
 
-/// Handle raw body upload (for API clients sending binary data directly)
+/// Handle raw body upload (for API clients sending binary data directly).
+///
+/// `dest_dir` is the fully-resolved directory the file should be written into;
+/// the caller is responsible for having validated it stays within the served
+/// root.
 pub async fn handle_raw_upload(
     body: axum::body::Bytes,
     filename: Option<&str>,
-    base_path: &Path,
+    dest_dir: &Path,
     config: &UploadConfig,
 ) -> Result<UploadedFile> {
     use tokio::io::BufWriter;
@@ -100,7 +98,7 @@ pub async fn handle_raw_upload(
 
     let sanitized_filename = crate::file_manager::sanitize_filename(&filename)?;
 
-    let destination = base_path.join(&sanitized_filename);
+    let destination = dest_dir.join(&sanitized_filename);
 
     if body.len() > config.max_size as usize {
         return Err(AppError::UploadFailed(format!(
@@ -125,11 +123,17 @@ pub async fn stream_file_for_download(path: &Path) -> Result<axum::response::Res
     use tokio::fs::File;
     use tokio_util::io::ReaderStream;
 
-    let metadata = crate::file_manager::get_file_metadata(path)?;
+    let metadata = crate::file_manager::get_file_metadata(path).await?;
     let file = File::open(path).await?;
 
     let stream = ReaderStream::new(file);
     let body = axum::body::Body::from_stream(stream);
+
+    // Suggested download name (still offered when the browser downloads).
+    let filename = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
 
     // Build response without ? since ResponseBuilder::body returns a different error type
     axum::response::Response::builder()
@@ -137,15 +141,23 @@ pub async fn stream_file_for_download(path: &Path) -> Result<axum::response::Res
         .header("Content-Length", metadata.len().to_string())
         .header(
             "Content-Disposition",
+            // "inline" (not "attachment") so renderable content such as
+            // index.html, images, and text is displayed by the browser instead
+            // of always being downloaded.
             format!(
-                "attachment; filename=\"{}\"",
-                path.file_name()
-                    .unwrap_or(std::ffi::OsStr::new("file"))
-                    .to_string_lossy()
+                "inline; filename=\"{}\"",
+                content_disposition_filename(&filename)
             ),
         )
         .body(body)
         .map_err(|e| AppError::Http(e.to_string()))
+}
+
+/// Return a filename that is safe to embed in a `Content-Disposition` header
+/// value (a bare token between quotes). Strips the quote and backslash
+/// characters that would otherwise terminate or corrupt the header value.
+fn content_disposition_filename(name: &str) -> String {
+    name.replace(['\\', '"'], "")
 }
 
 /// Get MIME type based on file extension
@@ -165,15 +177,8 @@ pub fn get_content_type(path: &Path) -> &'static str {
         Some("ico") => "image/x-icon",
         Some("wav") => "audio/wav",
         Some("mp3") => "audio/mpeg",
-        Some("ogg") => {
-            "audio/ogg;
- charset=utf-8"
-        }
-        Some("webm") => {
-            "video/webm,
-            video/quicktime,
-            application/mp4"
-        }
+        Some("ogg") => "audio/ogg",
+        Some("webm") => "video/webm",
         Some("pdf") => "application/pdf",
         Some("zip") => "application/zip",
         Some("tar") => "application/x-tar",
@@ -215,5 +220,36 @@ mod tests {
             "text/plain; charset=utf-8"
         );
         assert_eq!(get_content_type(Path::new("file.pdf")), "application/pdf");
+    }
+
+    #[test]
+    fn content_disposition_filename_strips_quotes_and_backslashes() {
+        assert_eq!(content_disposition_filename("my file.txt"), "my file.txt");
+        assert_eq!(content_disposition_filename("a\"b"), "ab");
+        assert_eq!(content_disposition_filename("a\\b"), "ab");
+    }
+
+    #[tokio::test]
+    async fn serves_content_inline_not_attachment() {
+        let dir = std::env::temp_dir().join(format!("updir_inline_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("index.html");
+        std::fs::write(&file, "<html></html>").unwrap();
+
+        let response = stream_file_for_download(&file).await.unwrap();
+        let disposition = response
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap();
+
+        assert!(
+            disposition.starts_with("inline"),
+            "expected inline disposition, got: {disposition}"
+        );
+        assert!(disposition.contains("filename=\"index.html\""));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

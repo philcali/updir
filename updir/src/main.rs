@@ -66,10 +66,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Create application state with upload size limit from CLI
     let max_upload_bytes = args.max_upload_size * 1024 * 1024;
-    let app_state = Arc::new(AppState::new(base_path, max_upload_bytes));
+    let app_state = Arc::new(AppState::new(base_path, max_upload_bytes, args.no_listings));
 
     // Build the router with middleware
-    let max_upload_bytes = (args.max_upload_size * 1024 * 1024) as usize;
+    let max_upload_limit = max_upload_bytes as usize;
 
     let app = build_routes()
         .with_state(app_state)
@@ -78,7 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Disable axum's default 2MB body limit (multipart uses with_limited_body which respects this)
         .layer(DefaultBodyLimit::disable())
         // Set body limit based on CLI flag via tower-http's RequestBodyLimitLayer
-        .layer(RequestBodyLimitLayer::new(max_upload_bytes));
+        .layer(RequestBodyLimitLayer::new(max_upload_limit));
 
     let app = if args.cors {
         warn!("CORS is enabled - this may have security implications");
