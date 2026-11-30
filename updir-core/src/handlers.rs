@@ -392,10 +392,13 @@ pub async fn upload_to_path(
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_else(|| "upload.bin".to_string());
 
-    // Create parent directories if they don't exist.
-    tokio::fs::create_dir_all(&dest_dir)
-        .await
-        .map_err(|e| AppError::UploadFailed(format!("Failed to create directories: {}", e)))?;
+    // Create parent directories if they don't exist. Log the underlying error
+    // server-side rather than echoing the raw OS error (which may include the
+    // full filesystem path) back to the client.
+    if let Err(e) = tokio::fs::create_dir_all(&dest_dir).await {
+        tracing::error!("Failed to create directory {}: {e}", dest_dir.display());
+        return Err(AppError::Io(e));
+    }
 
     // Write into the requested subdirectory, not always the server root.
     upload::handle_raw_upload(body, Some(&filename), &dest_dir, &config).await?;
