@@ -42,7 +42,12 @@ pub struct RenameQuery {
 pub async fn get_index(State(state): State<Arc<AppState>>) -> Result<axum::response::Response> {
     let index_path = state.base_path.join("index.html");
 
-    if index_path.exists() && index_path.is_file() {
+    let is_index_file = tokio::fs::metadata(&index_path)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false);
+
+    if is_index_file {
         stream_file_for_download(&index_path).await
     } else if state.no_listings {
         Err(AppError::NotFound("index".to_string().into()))
@@ -56,17 +61,17 @@ pub async fn get_static_file(
     State(state): State<Arc<AppState>>,
     AxumPath(path): AxumPath<String>,
 ) -> Result<axum::response::Response> {
-    let sanitized_path = crate::file_manager::validate_path(&state.base_path, &path)?;
+    let sanitized_path = crate::file_manager::validate_path(&state.base_path, &path).await?;
 
-    if sanitized_path.is_dir() {
-        if state.no_listings {
-            return Err(AppError::NotFound(path.into()));
+    match tokio::fs::metadata(&sanitized_path).await {
+        Ok(metadata) if metadata.is_dir() => {
+            if state.no_listings {
+                return Err(AppError::NotFound(path.into()));
+            }
+            serve_directory(&state.base_path, &sanitized_path).await
         }
-        serve_directory(&state.base_path, &sanitized_path).await
-    } else if sanitized_path.is_file() {
-        stream_file_for_download(&sanitized_path).await
-    } else {
-        Err(AppError::NotFound(path.into()))
+        Ok(metadata) if metadata.is_file() => stream_file_for_download(&sanitized_path).await,
+        _ => Err(AppError::NotFound(path.into())),
     }
 }
 
@@ -76,7 +81,7 @@ pub async fn get_static_file(
 /// (a sub-path of `base`). Both are needed so the generated page can build
 /// correct request URLs relative to the served root.
 pub async fn serve_directory(base: &Path, dir_path: &Path) -> Result<axum::response::Response> {
-    let entries = file_manager::list_directory(dir_path)?;
+    let entries = file_manager::list_directory(dir_path).await?;
 
     let html = build_directory_html(&entries, base, dir_path);
 
@@ -332,13 +337,17 @@ pub async fn delete_file(
     State(state): State<Arc<AppState>>,
     AxumPath(path): AxumPath<String>,
 ) -> Result<AxumJson<Value>> {
-    let sanitized_path = crate::file_manager::validate_path(&state.base_path, &path)?;
+    let sanitized_path = crate::file_manager::validate_path(&state.base_path, &path).await?;
 
-    if !sanitized_path.is_file() {
+    let is_file = tokio::fs::metadata(&sanitized_path)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false);
+    if !is_file {
         return Err(crate::error::AppError::NotFound(sanitized_path));
     }
 
-    file_manager::delete_file(&sanitized_path)?;
+    file_manager::delete_file(&sanitized_path).await?;
 
     Ok(AxumJson(json!({
         "status": "success",
@@ -381,7 +390,7 @@ pub async fn upload_to_path(
     // Resolve the requested path within the base directory. This also works
     // when the target does not exist yet (it is the upload destination) and
     // guarantees it cannot escape the base directory.
-    let destination = crate::file_manager::validate_path(&state.base_path, &path)?;
+    let destination = crate::file_manager::validate_path(&state.base_path, &path).await?;
 
     let dest_dir = destination
         .parent()
@@ -416,9 +425,9 @@ pub async fn rename_file(
     AxumPath(path): AxumPath<String>,
     query: Query<RenameQuery>,
 ) -> Result<AxumJson<Value>> {
-    let from_path = crate::file_manager::validate_path(&state.base_path, &path)?;
+    let from_path = crate::file_manager::validate_path(&state.base_path, &path).await?;
 
-    if !from_path.exists() {
+    if !tokio::fs::try_exists(&from_path).await.unwrap_or(false) {
         return Err(crate::error::AppError::NotFound(from_path));
     }
 
@@ -434,14 +443,14 @@ pub async fn rename_file(
         parent.join(safe_name)
     } else if let Some(new_path) = query.new_path.clone() {
         // 'new_path' is relative to the served root; validate it directly.
-        crate::file_manager::validate_path(&state.base_path, &new_path)?
+        crate::file_manager::validate_path(&state.base_path, &new_path).await?
     } else {
         return Err(AppError::UploadFailed(
             "Either 'new_name' or 'new_path' parameter is required".to_string(),
         ));
     };
 
-    file_manager::rename_file(&from_path, &to_path)?;
+    file_manager::rename_file(&from_path, &to_path).await?;
 
     Ok(AxumJson(json!({
         "status": "success",

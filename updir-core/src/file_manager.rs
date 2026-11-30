@@ -43,7 +43,7 @@ pub fn sanitize_filename(name: &str) -> Result<String> {
 ///    upload or rename), and
 ///  - resolves symbolic links on the existing portion so a symlink pointing
 ///    outside the base directory cannot be used to escape it.
-pub fn validate_path(base: &Path, requested: &str) -> Result<PathBuf> {
+pub async fn validate_path(base: &Path, requested: &str) -> Result<PathBuf> {
     let requested_path = Path::new(requested);
 
     // Absolute paths are never allowed.
@@ -76,13 +76,14 @@ pub fn validate_path(base: &Path, requested: &str) -> Result<PathBuf> {
     // The logical (non-canonical) target path.
     let logical = base.join(PathBuf::from_iter(&components));
 
-    let canonical_base = std::fs::canonicalize(base)
+    let canonical_base = tokio::fs::canonicalize(base)
+        .await
         .map_err(|_e| AppError::DirectoryNotFound(base.to_path_buf()))?;
 
     // Canonicalize the deepest *existing* ancestor so we can resolve symlinks
     // without requiring the leaf to exist (e.g. uploads/creates).
-    let deepest = deepest_existing_ancestor(&logical, &canonical_base);
-    let canonical_deepest = std::fs::canonicalize(&deepest).map_err(|e| {
+    let deepest = deepest_existing_ancestor(&logical, &canonical_base).await;
+    let canonical_deepest = tokio::fs::canonicalize(&deepest).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             AppError::NotFound(logical.clone())
         } else {
@@ -112,11 +113,16 @@ pub fn validate_path(base: &Path, requested: &str) -> Result<PathBuf> {
 /// If no prefix exists, `fallback` (the canonical base) is returned. This lets
 /// [`validate_path`] canonicalize an existing ancestor of a not-yet-existing
 /// path.
-fn deepest_existing_ancestor(path: &Path, fallback: &Path) -> PathBuf {
+async fn deepest_existing_ancestor(path: &Path, fallback: &Path) -> PathBuf {
     let mut current = path.to_path_buf();
     loop {
-        if current.exists() {
-            return current;
+        // `try_exists` is async (does not block the runtime). A stat error (e.g.
+        // permissions) is treated as "not found" so we fall back to the
+        // canonical base, which already exists.
+        match tokio::fs::try_exists(&current).await {
+            Ok(true) => return current,
+            Ok(false) => {}
+            Err(_) => return fallback.to_path_buf(),
         }
         if !current.pop() {
             return fallback.to_path_buf();
@@ -125,15 +131,18 @@ fn deepest_existing_ancestor(path: &Path, fallback: &Path) -> PathBuf {
 }
 
 /// List contents of a directory
-pub fn list_directory(path: &Path) -> Result<Vec<DirectoryEntry>> {
+pub async fn list_directory(path: &Path) -> Result<Vec<DirectoryEntry>> {
     let mut entries = Vec::new();
 
-    for entry in std::fs::read_dir(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => AppError::DirectoryNotFound(path.to_path_buf()),
-        _ => AppError::Io(e),
-    })? {
-        let entry = entry.map_err(AppError::Io)?;
-        let metadata = entry.metadata().map_err(AppError::Io)?;
+    let mut read_dir = tokio::fs::read_dir(path)
+        .await
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => AppError::DirectoryNotFound(path.to_path_buf()),
+            _ => AppError::Io(e),
+        })?;
+
+    while let Some(entry) = read_dir.next_entry().await.map_err(AppError::Io)? {
+        let metadata = entry.metadata().await.map_err(AppError::Io)?;
 
         entries.push(DirectoryEntry {
             name: entry.file_name().to_string_lossy().to_string(),
@@ -163,66 +172,77 @@ pub struct DirectoryEntry {
 }
 
 /// Delete a file
-pub fn delete_file(path: &Path) -> Result<()> {
-    if !path.exists() {
-        return Err(AppError::NotFound(path.to_path_buf()));
-    }
+pub async fn delete_file(path: &Path) -> Result<()> {
+    let metadata = tokio::fs::metadata(path).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            AppError::NotFound(path.to_path_buf())
+        } else {
+            AppError::Io(e)
+        }
+    })?;
 
-    if path.is_dir() {
+    if metadata.is_dir() {
         // For now, only allow deleting files. Directories need recursive handling.
         // We'll support empty directory deletion for simplicity.
-        let is_empty = std::fs::read_dir(path)?.next().is_none();
+        let mut read_dir = tokio::fs::read_dir(path).await.map_err(AppError::Io)?;
+        let is_empty = read_dir.next_entry().await.map_err(AppError::Io)?.is_none();
         if !is_empty {
             return Err(AppError::UploadFailed(
                 "Cannot delete non-empty directory".to_string(),
             ));
         }
-        std::fs::remove_dir(path).map_err(AppError::Io)
+        tokio::fs::remove_dir(path).await.map_err(AppError::Io)
     } else {
-        std::fs::remove_file(path).map_err(AppError::Io)
+        tokio::fs::remove_file(path).await.map_err(AppError::Io)
     }
 }
 
 /// Rename or move a file within the allowed directory tree
-pub fn rename_file(from: &Path, to: &Path) -> Result<()> {
+pub async fn rename_file(from: &Path, to: &Path) -> Result<()> {
     if from == to {
         return Err(AppError::RenameSamePath);
     }
 
     // Validate both paths are within base directory (caller should handle this)
     // but double-check for safety
-    let from_canonical =
-        std::fs::canonicalize(from).map_err(|_e| AppError::NotFound(from.to_path_buf()))?;
+    let from_canonical = tokio::fs::canonicalize(from)
+        .await
+        .map_err(|_e| AppError::NotFound(from.to_path_buf()))?;
     let to_parent = to
         .parent()
         .ok_or_else(|| AppError::UploadFailed("Invalid destination path".to_string()))?;
 
     // Check if 'to' parent is within base (caller responsibility, but we verify)
-    let _ = std::fs::canonicalize(to_parent)
+    let _ = tokio::fs::canonicalize(to_parent)
+        .await
         .map_err(|_| AppError::DirectoryNotFound(to_parent.to_path_buf()))?;
 
-    // If destination exists and is a directory, append the source filename
-    let dest_path = if to.is_dir() {
-        let filename = from.file_name().ok_or_else(|| {
-            AppError::UploadFailed("Cannot extract filename from source path".to_string())
-        })?;
-        to.join(filename)
-    } else {
-        to.to_path_buf()
+    // If destination exists and is a directory, append the source filename.
+    let dest_path = match tokio::fs::metadata(to).await {
+        Ok(metadata) if metadata.is_dir() => {
+            let filename = from.file_name().ok_or_else(|| {
+                AppError::UploadFailed("Cannot extract filename from source path".to_string())
+            })?;
+            to.join(filename)
+        }
+        // Not a directory (or does not exist yet): use the requested path as-is.
+        _ => to.to_path_buf(),
     };
 
-    std::fs::rename(&from_canonical, &dest_path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            AppError::NotFound(from.to_path_buf())
-        } else {
-            AppError::Io(e)
-        }
-    })
+    tokio::fs::rename(&from_canonical, &dest_path)
+        .await
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                AppError::NotFound(from.to_path_buf())
+            } else {
+                AppError::Io(e)
+            }
+        })
 }
 
 /// Read a file into memory (use streaming for large files)
-pub fn read_file(path: &Path) -> Result<Vec<u8>> {
-    std::fs::read(path).map_err(|e| {
+pub async fn read_file(path: &Path) -> Result<Vec<u8>> {
+    tokio::fs::read(path).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             AppError::NotFound(path.to_path_buf())
         } else {
@@ -232,8 +252,8 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// Get file metadata
-pub fn get_file_metadata(path: &Path) -> Result<std::fs::Metadata> {
-    std::fs::metadata(path).map_err(|e| {
+pub async fn get_file_metadata(path: &Path) -> Result<std::fs::Metadata> {
+    tokio::fs::metadata(path).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             AppError::NotFound(path.to_path_buf())
         } else {
@@ -283,56 +303,56 @@ mod tests {
         assert!(sanitize_filename("a\0b").is_err());
     }
 
-    #[test]
-    fn validate_path_allows_existing_relative() {
+    #[tokio::test]
+    async fn validate_path_allows_existing_relative() {
         let base = temp_base();
         let file = base.join("hello.txt");
         fs::write(&file, "hi").unwrap();
 
-        let resolved = validate_path(&base, "hello.txt").unwrap();
+        let resolved = validate_path(&base, "hello.txt").await.unwrap();
         assert_eq!(resolved, base.join("hello.txt"));
     }
 
-    #[test]
-    fn validate_path_allows_not_yet_existing_destination() {
+    #[tokio::test]
+    async fn validate_path_allows_not_yet_existing_destination() {
         // Uploads/renames target paths that do not exist yet; these must be
         // accepted as long as they stay within the base directory.
         let base = temp_base();
-        let resolved = validate_path(&base, "sub/dir/new.txt").unwrap();
+        let resolved = validate_path(&base, "sub/dir/new.txt").await.unwrap();
         assert_eq!(resolved, base.join("sub/dir/new.txt"));
     }
 
-    #[test]
-    fn validate_path_rejects_parent_traversal() {
+    #[tokio::test]
+    async fn validate_path_rejects_parent_traversal() {
         let base = temp_base();
         assert!(matches!(
-            validate_path(&base, "../etc/passwd"),
+            validate_path(&base, "../etc/passwd").await,
             Err(AppError::PathTraversal(_))
         ));
         assert!(matches!(
-            validate_path(&base, "a/../../etc/passwd"),
-            Err(AppError::PathTraversal(_))
-        ));
-    }
-
-    #[test]
-    fn validate_path_rejects_absolute_paths() {
-        let base = temp_base();
-        assert!(matches!(
-            validate_path(&base, "/etc/passwd"),
+            validate_path(&base, "a/../../etc/passwd").await,
             Err(AppError::PathTraversal(_))
         ));
     }
 
-    #[test]
-    fn validate_path_allows_root_and_dot() {
+    #[tokio::test]
+    async fn validate_path_rejects_absolute_paths() {
         let base = temp_base();
-        assert_eq!(validate_path(&base, "").unwrap(), base);
-        assert_eq!(validate_path(&base, ".").unwrap(), base);
+        assert!(matches!(
+            validate_path(&base, "/etc/passwd").await,
+            Err(AppError::PathTraversal(_))
+        ));
     }
 
-    #[test]
-    fn validate_path_blocks_symlink_escape() {
+    #[tokio::test]
+    async fn validate_path_allows_root_and_dot() {
+        let base = temp_base();
+        assert_eq!(validate_path(&base, "").await.unwrap(), base);
+        assert_eq!(validate_path(&base, ".").await.unwrap(), base);
+    }
+
+    #[tokio::test]
+    async fn validate_path_blocks_symlink_escape() {
         let base = temp_base();
         let outside = std::env::temp_dir().join(format!("updir_outside_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&outside).unwrap();
@@ -344,7 +364,7 @@ mod tests {
         symlink(&outside, &link).unwrap();
 
         assert!(matches!(
-            validate_path(&base, "link/secret.txt"),
+            validate_path(&base, "link/secret.txt").await,
             Err(AppError::PathTraversal(_))
         ));
 

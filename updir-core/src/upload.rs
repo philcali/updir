@@ -123,7 +123,7 @@ pub async fn stream_file_for_download(path: &Path) -> Result<axum::response::Res
     use tokio::fs::File;
     use tokio_util::io::ReaderStream;
 
-    let metadata = crate::file_manager::get_file_metadata(path)?;
+    let metadata = crate::file_manager::get_file_metadata(path).await?;
     let file = File::open(path).await?;
 
     let stream = ReaderStream::new(file);
