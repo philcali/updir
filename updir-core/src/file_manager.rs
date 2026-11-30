@@ -41,33 +41,40 @@ pub fn sanitize_filename(name: &str) -> Result<String> {
     Ok(name.trim().to_string())
 }
 
-/// Validate that a requested path stays within the base directory
+/// Validate that a requested path stays within the base directory.
+///
+/// `requested` must be a path *relative* to `base`. The returned path is the
+/// fully-qualified target (`base` joined with the requested path).
+///
+/// Unlike a naive `base.join(requested)`, this:
+///  - rejects absolute paths and any `..` traversal,
+///  - works for paths that do not exist yet (e.g. the destination of an
+///    upload or rename), and
+///  - resolves symbolic links on the existing portion so a symlink pointing
+///    outside the base directory cannot be used to escape it.
 pub fn validate_path(base: &Path, requested: &str) -> Result<PathBuf> {
-    let mut components = Path::new(requested).components().peekable();
+    let requested_path = Path::new(requested);
 
-    // Check for absolute path
-    if matches!(components.peek(), Some(Component::Prefix(_))) || requested.starts_with('/') {
+    // Absolute paths are never allowed.
+    if requested_path.is_absolute() {
         return Err(AppError::PathTraversal(
             "Absolute paths not allowed".to_string(),
         ));
     }
 
-    let mut normalized = base.to_path_buf();
-
-    for component in components {
+    // Collect the normal components, rejecting traversal (`..`) and root
+    // components. `.` components are ignored.
+    let mut components: Vec<std::ffi::OsString> = Vec::new();
+    for component in requested_path.components() {
         match component {
-            Component::CurDir => {} // Skip "."
+            Component::CurDir => {} // skip "."
             Component::ParentDir => {
-                // Disallow ".." - we only allow traversal within the base
                 return Err(AppError::PathTraversal(
                     "Parent directory access not allowed".to_string(),
                 ));
             }
-            Component::Normal(c) => {
-                normalized.push(c);
-            }
+            Component::Normal(c) => components.push(c.to_os_string()),
             Component::Prefix(_) | Component::RootDir => {
-                // Root components shouldn't appear in relative paths, but handle them
                 return Err(AppError::PathTraversal(
                     "Absolute path components not allowed".to_string(),
                 ));
@@ -75,27 +82,54 @@ pub fn validate_path(base: &Path, requested: &str) -> Result<PathBuf> {
         }
     }
 
-    // Canonicalize both paths to resolve any symlinks
-    let normalized_path = normalized.clone();
-    let canonical_base = std::fs::canonicalize(base)
-        .map_err(|_e| AppError::DirectoryNotFound(normalized.clone()))?;
+    // The logical (non-canonical) target path.
+    let logical = base.join(PathBuf::from_iter(&components));
 
-    let canonical_full = std::fs::canonicalize(&normalized).map_err(|e| {
+    let canonical_base = std::fs::canonicalize(base)
+        .map_err(|_e| AppError::DirectoryNotFound(base.to_path_buf()))?;
+
+    // Canonicalize the deepest *existing* ancestor so we can resolve symlinks
+    // without requiring the leaf to exist (e.g. uploads/creates).
+    let deepest = deepest_existing_ancestor(&logical, &canonical_base);
+    let canonical_deepest = std::fs::canonicalize(&deepest).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            AppError::NotFound(normalized_path)
+            AppError::NotFound(logical.clone())
         } else {
             AppError::Io(e)
         }
     })?;
 
-    // Verify the final path is within the base directory
+    // Re-append the not-yet-existing tail and verify the fully-resolved path
+    // stays within the base directory.
+    let tail = logical
+        .strip_prefix(&deepest)
+        .unwrap_or_else(|_| Path::new(""));
+    let canonical_full = canonical_deepest.join(tail);
+
     if canonical_full.starts_with(&canonical_base) {
-        Ok(normalized)
+        Ok(logical)
     } else {
         Err(AppError::PathTraversal(format!(
             "Access to '{}' is outside the allowed directory",
-            normalized.display()
+            logical.display()
         )))
+    }
+}
+
+/// Return the longest existing prefix of `path` (following symlinks).
+///
+/// If no prefix exists, `fallback` (the canonical base) is returned. This lets
+/// [`validate_path`] canonicalize an existing ancestor of a not-yet-existing
+/// path.
+fn deepest_existing_ancestor(path: &Path, fallback: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    loop {
+        if current.exists() {
+            return current;
+        }
+        if !current.pop() {
+            return fallback.to_path_buf();
+        }
     }
 }
 
@@ -215,4 +249,86 @@ pub fn get_file_metadata(path: &Path) -> Result<std::fs::Metadata> {
             AppError::Io(e)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    fn temp_base() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("updir_validate_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn validate_path_allows_existing_relative() {
+        let base = temp_base();
+        let file = base.join("hello.txt");
+        fs::write(&file, "hi").unwrap();
+
+        let resolved = validate_path(&base, "hello.txt").unwrap();
+        assert_eq!(resolved, base.join("hello.txt"));
+    }
+
+    #[test]
+    fn validate_path_allows_not_yet_existing_destination() {
+        // Uploads/renames target paths that do not exist yet; these must be
+        // accepted as long as they stay within the base directory.
+        let base = temp_base();
+        let resolved = validate_path(&base, "sub/dir/new.txt").unwrap();
+        assert_eq!(resolved, base.join("sub/dir/new.txt"));
+    }
+
+    #[test]
+    fn validate_path_rejects_parent_traversal() {
+        let base = temp_base();
+        assert!(matches!(
+            validate_path(&base, "../etc/passwd"),
+            Err(AppError::PathTraversal(_))
+        ));
+        assert!(matches!(
+            validate_path(&base, "a/../../etc/passwd"),
+            Err(AppError::PathTraversal(_))
+        ));
+    }
+
+    #[test]
+    fn validate_path_rejects_absolute_paths() {
+        let base = temp_base();
+        assert!(matches!(
+            validate_path(&base, "/etc/passwd"),
+            Err(AppError::PathTraversal(_))
+        ));
+    }
+
+    #[test]
+    fn validate_path_allows_root_and_dot() {
+        let base = temp_base();
+        assert_eq!(validate_path(&base, "").unwrap(), base);
+        assert_eq!(validate_path(&base, ".").unwrap(), base);
+    }
+
+    #[test]
+    fn validate_path_blocks_symlink_escape() {
+        let base = temp_base();
+        let outside = std::env::temp_dir().join(format!("updir_outside_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "top secret").unwrap();
+
+        // A symlink inside the base pointing outside must not be usable to
+        // read files outside the base.
+        let link = base.join("link");
+        symlink(&outside, &link).unwrap();
+
+        assert!(matches!(
+            validate_path(&base, "link/secret.txt"),
+            Err(AppError::PathTraversal(_))
+        ));
+
+        fs::remove_file(&link).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
 }

@@ -82,11 +82,15 @@ pub async fn handle_multipart_upload(
     Ok(uploaded_files)
 }
 
-/// Handle raw body upload (for API clients sending binary data directly)
+/// Handle raw body upload (for API clients sending binary data directly).
+///
+/// `dest_dir` is the fully-resolved directory the file should be written into;
+/// the caller is responsible for having validated it stays within the served
+/// root.
 pub async fn handle_raw_upload(
     body: axum::body::Bytes,
     filename: Option<&str>,
-    base_path: &Path,
+    dest_dir: &Path,
     config: &UploadConfig,
 ) -> Result<UploadedFile> {
     use tokio::io::BufWriter;
@@ -100,7 +104,7 @@ pub async fn handle_raw_upload(
 
     let sanitized_filename = crate::file_manager::sanitize_filename(&filename)?;
 
-    let destination = base_path.join(&sanitized_filename);
+    let destination = dest_dir.join(&sanitized_filename);
 
     if body.len() > config.max_size as usize {
         return Err(AppError::UploadFailed(format!(
@@ -165,15 +169,8 @@ pub fn get_content_type(path: &Path) -> &'static str {
         Some("ico") => "image/x-icon",
         Some("wav") => "audio/wav",
         Some("mp3") => "audio/mpeg",
-        Some("ogg") => {
-            "audio/ogg;
- charset=utf-8"
-        }
-        Some("webm") => {
-            "video/webm,
-            video/quicktime,
-            application/mp4"
-        }
+        Some("ogg") => "audio/ogg",
+        Some("webm") => "video/webm",
         Some("pdf") => "application/pdf",
         Some("zip") => "application/zip",
         Some("tar") => "application/x-tar",
