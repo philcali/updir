@@ -129,21 +129,35 @@ pub async fn stream_file_for_download(path: &Path) -> Result<axum::response::Res
     let stream = ReaderStream::new(file);
     let body = axum::body::Body::from_stream(stream);
 
+    // Suggested download name (still offered when the browser downloads).
+    let filename = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+
     // Build response without ? since ResponseBuilder::body returns a different error type
     axum::response::Response::builder()
         .header("Content-Type", get_content_type(path))
         .header("Content-Length", metadata.len().to_string())
         .header(
             "Content-Disposition",
+            // "inline" (not "attachment") so renderable content such as
+            // index.html, images, and text is displayed by the browser instead
+            // of always being downloaded.
             format!(
-                "attachment; filename=\"{}\"",
-                path.file_name()
-                    .unwrap_or(std::ffi::OsStr::new("file"))
-                    .to_string_lossy()
+                "inline; filename=\"{}\"",
+                content_disposition_filename(&filename)
             ),
         )
         .body(body)
         .map_err(|e| AppError::Http(e.to_string()))
+}
+
+/// Return a filename that is safe to embed in a `Content-Disposition` header
+/// value (a bare token between quotes). Strips the quote and backslash
+/// characters that would otherwise terminate or corrupt the header value.
+fn content_disposition_filename(name: &str) -> String {
+    name.replace(['\\', '"'], "")
 }
 
 /// Get MIME type based on file extension
@@ -206,5 +220,36 @@ mod tests {
             "text/plain; charset=utf-8"
         );
         assert_eq!(get_content_type(Path::new("file.pdf")), "application/pdf");
+    }
+
+    #[test]
+    fn content_disposition_filename_strips_quotes_and_backslashes() {
+        assert_eq!(content_disposition_filename("my file.txt"), "my file.txt");
+        assert_eq!(content_disposition_filename("a\"b"), "ab");
+        assert_eq!(content_disposition_filename("a\\b"), "ab");
+    }
+
+    #[tokio::test]
+    async fn serves_content_inline_not_attachment() {
+        let dir = std::env::temp_dir().join(format!("updir_inline_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("index.html");
+        std::fs::write(&file, "<html></html>").unwrap();
+
+        let response = stream_file_for_download(&file).await.unwrap();
+        let disposition = response
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap();
+
+        assert!(
+            disposition.starts_with("inline"),
+            "expected inline disposition, got: {disposition}"
+        );
+        assert!(disposition.contains("filename=\"index.html\""));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
