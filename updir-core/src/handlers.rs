@@ -354,7 +354,6 @@ pub async fn upload_file(
 ) -> Result<AxumJson<Value>> {
     let config = upload::UploadConfig {
         max_size: state.max_upload_size,
-        allowed_extensions: None,
     };
     let uploaded_files =
         upload::handle_multipart_upload(multipart, &state.base_path, &config).await?;
@@ -377,7 +376,6 @@ pub async fn upload_to_path(
 ) -> Result<AxumJson<Value>> {
     let config = upload::UploadConfig {
         max_size: state.max_upload_size,
-        allowed_extensions: None,
     };
 
     // Resolve the requested path within the base directory. This also works

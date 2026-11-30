@@ -27,9 +27,6 @@ pub enum AppError {
     #[error("Rename failed: source and destination are the same")]
     RenameSamePath,
 
-    #[error("Permission denied: {0}")]
-    PermissionDenied(PathBuf),
-
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -66,9 +63,6 @@ impl IntoResponse for AppError {
                 StatusCode::BAD_REQUEST,
                 "Source and destination are same".to_string(),
             ),
-            AppError::PermissionDenied(_) => {
-                (StatusCode::FORBIDDEN, "Permission denied".to_string())
-            }
             AppError::Io(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             AppError::Http(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg.clone()),
             AppError::Multipart(e) => (StatusCode::BAD_REQUEST, e.to_string()),

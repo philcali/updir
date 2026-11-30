@@ -11,14 +11,12 @@ pub const MAX_UPLOAD_SIZE: u64 = 100 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct UploadConfig {
     pub max_size: u64,
-    pub allowed_extensions: Option<Vec<String>>,
 }
 
 impl Default for UploadConfig {
     fn default() -> Self {
         Self {
             max_size: MAX_UPLOAD_SIZE,
-            allowed_extensions: None,
         }
     }
 }
@@ -32,7 +30,6 @@ pub async fn handle_multipart_upload(
     let mut uploaded_files = Vec::new();
 
     while let Some(field) = multipart.next_field().await? {
-        let name = field.name().map(|n| n.to_string()).unwrap_or_default();
         let filename = field.file_name().map(|f| f.to_string());
 
         // Only process if we have a filename (actual file upload)
@@ -73,9 +70,6 @@ pub async fn handle_multipart_upload(
                 path: destination,
                 size: total_bytes,
             });
-        } else if name == "new_name" || name == "new_path" {
-            // This is for rename operations - text content will be in the field
-            let _ = field.text().await;
         }
     }
 
